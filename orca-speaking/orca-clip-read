@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""orca-clip-read - بيقرا الحافظة ويطبع النتيجة JSON على المخرج.
+
+بيشتغل من الإضافة في thread منفصل، ومابينطقش أي حاجة: الإضافة هي اللي بتنطق
+بصوت أوركا. الترتيب: wl-paste، وبعده xclip، وبعده xsel.
+
+المخرج:
+  {"ok": true,  "kind": "text",  "text": "...", "tool": "wl-paste"}
+  {"ok": true,  "kind": "image", "tool": "wl-paste"}
+  {"ok": false, "kind": "empty", "tool": "..."}
+  {"ok": false, "kind": "none",  "error": "..."}
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+MAX_CHARS = 4000
+IMAGE_TYPES = ("image/png", "image/jpeg", "image/jpg", "image/gif", "image/bmp",
+               "image/webp", "image/tiff", "image/svg+xml")
+
+
+def _run(command, timeout=1.0):
+    """بينفذ أمر ويرجع (stdout, code). مابيرميش خطأ."""
+    try:
+        done = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=dict(os.environ),
+        )
+        return done.stdout or "", done.returncode
+    except Exception:
+        return "", -1
+
+
+def _wl_types():
+    out, code = _run(["wl-paste", "--list-types"])
+    if code != 0:
+        return []
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def _xclip_types():
+    out, code = _run(["xclip", "-o", "-selection", "clipboard", "-t", "TARGETS"])
+    if code != 0:
+        return []
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def _has_image(types):
+    for item in types:
+        low = item.lower()
+        for wanted in IMAGE_TYPES:
+            if low.startswith(wanted):
+                return True
+    return False
+
+
+def read_clipboard():
+    """بيرجع dict النتيجة."""
+    if shutil.which("wl-paste"):
+        types = _wl_types()
+        if _has_image(types):
+            return {"ok": True, "kind": "image", "tool": "wl-paste"}
+        text, code = _run(["wl-paste", "--no-newline"])
+        if code == 0 and text.strip():
+            return {"ok": True, "kind": "text", "text": text[:MAX_CHARS], "tool": "wl-paste"}
+        if code == 0:
+            return {"ok": False, "kind": "empty", "tool": "wl-paste"}
+
+    if shutil.which("xclip"):
+        types = _xclip_types()
+        if _has_image(types):
+            return {"ok": True, "kind": "image", "tool": "xclip"}
+        text, code = _run(["xclip", "-o", "-selection", "clipboard"])
+        if code == 0 and text.strip():
+            return {"ok": True, "kind": "text", "text": text[:MAX_CHARS], "tool": "xclip"}
+        if code == 0:
+            return {"ok": False, "kind": "empty", "tool": "xclip"}
+
+    if shutil.which("xsel"):
+        text, code = _run(["xsel", "--clipboard", "--output"])
+        if code == 0 and text.strip():
+            return {"ok": True, "kind": "text", "text": text[:MAX_CHARS], "tool": "xsel"}
+        if code == 0:
+            return {"ok": False, "kind": "empty", "tool": "xsel"}
+
+    return {"ok": False, "kind": "none", "error": "مفيش أداة حافظة"}
+
+
+def main(argv):
+    try:
+        result = read_clipboard()
+    except Exception as exc:
+        result = {"ok": False, "kind": "none", "error": repr(exc)}
+    sys.stdout.write(json.dumps(result, ensure_ascii=False))
+    sys.stdout.flush()
+    return 0 if result.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

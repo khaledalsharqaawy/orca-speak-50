@@ -1,0 +1,747 @@
+#!/usr/bin/env python3
+"""Copy the last text Orca spoke, or open it in a window.
+
+--prev / --next walk the history.
+--list opens the numbered list window (or saves a file).
+--doc opens the virtual window: the spoken text as a document, arrows read it line by line.
+--dialog / --doc-window are internal."""
+import configparser
+import json
+import signal
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+DATA = os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+    "orca-last-spoken",
+)
+LAST_FILE = os.path.join(DATA, "last.txt")
+CONFIG = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "orca-last-spoken", "config.ini",
+)
+DEFAULT_NAME = "orca-clipboard.txt"
+
+DOC_EMPTY = "مفيش جمل متسجلة"
+DOC_NO_ORCA = ("مقدرتش أوصل لأوركا.\n"
+               "اتأكد إن أوركا شغال وإن الإضافة متثبتة، وبعدين جرب تاني.\n"
+               "ولو لسه مش شغال، اعمل:  orca --replace")
+
+
+def downloads_dir():
+    d = ""
+    try:
+        d = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True,
+                           text=True, timeout=3).stdout.strip()
+    except Exception:
+        pass
+    home = os.path.expanduser("~")
+    if not d or d == home:
+        d = os.path.join(home, "Downloads")
+    return d
+
+
+def load_config():
+    cfg = {"output_dir": "", "speak_confirmation": "0", "confirm_text": "تم النسخ"}
+    cp = configparser.ConfigParser()
+    try:
+        cp.read(CONFIG, encoding="utf-8")
+        if cp.has_section("main"):
+            cfg.update({k: v for k, v in cp.items("main") if v != ""})
+    except Exception:
+        pass
+    return cfg
+
+
+def output_dir(cfg):
+    """Where copies are saved: config.ini output_dir, else ~/Downloads/orca-copy."""
+    p = cfg.get("output_dir", "").strip()
+    if p:
+        return os.path.expanduser(p)
+    return os.path.join(downloads_dir(), "orca-copy")
+
+
+def new_file_path(folder, now=None, prefix="orca-copy"):
+    """~/Downloads/orca-copy-2026-11-25-173012.txt (adds -2, -3 if it exists)."""
+    stamp = time.strftime("%Y-%m-%d-%H%M%S", time.localtime(now))
+    base = os.path.join(folder, "%s-%s" % (prefix, stamp))
+    path = base + ".txt"
+    n = 2
+    while os.path.exists(path):
+        path = "%s-%d.txt" % (base, n)
+        n += 1
+    return path
+
+
+def save_new_file(folder, text, now=None, prefix="orca-copy"):
+    os.makedirs(folder, exist_ok=True)
+    path = new_file_path(folder, now, prefix)
+    with open(path, "x", encoding="utf-8") as f:
+        f.write(text.rstrip("\n") + "\n")
+    return path
+
+
+def send_command(cmd):
+    """Ask the recorder inside Orca to walk the history (Shift+F11 / Shift+F12)."""
+    alive = os.path.join(DATA, "alive")
+    try:
+        fresh = time.time() - os.path.getmtime(alive) < 20
+    except OSError:
+        fresh = False
+    cmds = os.path.join(DATA, "cmds")
+    os.makedirs(cmds, exist_ok=True)
+    name = "%d-%s" % (time.time_ns(), cmd)
+    tmp = os.path.join(cmds, "." + name)
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(cmd)
+    os.replace(tmp, os.path.join(cmds, name))
+    if not fresh:
+        print("Orca does not seem to be running the add-on. Restart Orca.", file=sys.stderr)
+        beep(False, load_config())
+        return 1
+    return 0
+
+
+def set_clipboard(text):
+    """Returns the name of the tool that worked, or None."""
+    wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+    tools = []
+    if wayland and shutil.which("wl-copy"):
+        tools.append(["wl-copy"])
+    if shutil.which("xclip"):
+        tools.append(["xclip", "-selection", "clipboard"])
+    if shutil.which("xsel"):
+        tools.append(["xsel", "--clipboard", "--input"])
+    if not wayland and shutil.which("wl-copy") and not tools:
+        tools.append(["wl-copy"])
+    for cmd in tools:
+        try:
+            # xclip stays in the background to serve the clipboard; do not wait for it.
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            p.stdin.write(text.encode("utf-8"))
+            p.stdin.close()
+            time.sleep(0.15)
+            if p.poll() not in (None, 0):
+                continue
+            return cmd[0]
+        except Exception:
+            continue
+    return None
+
+
+def _tone_dir():
+    return os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "khaled-orca"
+    )
+
+
+def _write_tone(path, freqs, ms=110, rate=22050):
+    import math
+    import struct
+    import wave
+
+    frames = bytearray()
+    gap = int(rate * 0.03)
+    for freq in freqs:
+        count = int(rate * ms / 1000.0)
+        for index in range(count):
+            value = int(11000 * math.sin(2 * math.pi * freq * index / rate))
+            frames += struct.pack("<h", value)
+        frames += b"\x00\x00" * gap
+    with wave.open(path, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(bytes(frames))
+
+
+def tone_file(ok=True):
+    try:
+        folder = _tone_dir()
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "ok.wav" if ok else "err.wav")
+        if not os.path.exists(path):
+            _write_tone(path, (880, 1320) if ok else (320, 220))
+        return path
+    except Exception:
+        return None
+
+
+PLAYERS = (
+    ("paplay", ["paplay"]),
+    ("aplay", ["aplay", "-q"]),
+    ("play", ["play", "-q"]),
+    ("canberra-gtk-play", ["canberra-gtk-play", "-f"]),
+    ("ffplay", ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"]),
+)
+
+
+def tone_player():
+    for name, _args in PLAYERS:
+        if shutil.which(name):
+            return name
+    return None
+
+
+def tone_command(path):
+    for name, args in PLAYERS:
+        if shutil.which(name):
+            return args + [path]
+    return None
+
+
+def beep(ok, cfg):
+    """نغمة التأكيد. بتجرب كل أدوات الصوت المتاحة، وما بتسكتش من غير ما تقول."""
+    if cfg.get("speak_confirmation", "0") == "1" and shutil.which("spd-say"):
+        msg = cfg.get("confirm_text", "تم النسخ") if ok else "Error"
+        subprocess.Popen(["spd-say", msg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    path = tone_file(ok)
+    command = tone_command(path) if path else None
+    if command:
+        subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return True
+    if shutil.which("canberra-gtk-play"):
+        snd = "complete" if ok else "dialog-error"
+        subprocess.Popen(["canberra-gtk-play", "-i", snd], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    return False
+
+
+SNAP = os.path.join(DATA, "list.json")
+PIDFILE = os.path.join(DATA, "dialog.pid")
+
+
+def have_gtk():
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return False
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk  # noqa
+        return True
+    except Exception:
+        return False
+
+
+def close_old_dialog():
+    try:
+        pid = int(open(PIDFILE).read().strip())
+        if "orca-copy-last" in open("/proc/%d/cmdline" % pid).read():
+            os.kill(pid, signal.SIGTERM)
+            time.sleep(0.2)
+    except Exception:
+        pass
+
+
+def fresh_snapshot(cfg):
+    """Ask Orca for a new list.json. True when it was written."""
+    try:
+        before = os.path.getmtime(SNAP)
+    except OSError:
+        before = 0
+    if send_command("snapshot") != 0:
+        return False
+    for _ in range(40):  # up to 4 s for Orca to write the snapshot
+        try:
+            if os.path.getmtime(SNAP) != before:
+                return True
+        except OSError:
+            pass
+        time.sleep(0.1)
+    print("The list was not written. Is Orca running the add-on?", file=sys.stderr)
+    beep(False, cfg)
+    return False
+
+
+def open_list(cfg):
+    """Ctrl+Shift+F11: ask Orca's recorder for a snapshot, then show the list window.
+    Falls back to saving a text file when there is no GTK/display or list_mode = file."""
+    if cfg.get("list_mode", "window") == "file" or not have_gtk():
+        return send_command("save")
+    if not fresh_snapshot(cfg):
+        return 1
+    close_old_dialog()
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "--dialog"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    return 0
+
+
+EDITORS = ("pluma", "xed", "gedit", "mousepad", "kate", "gnome-text-editor")
+DOCDIR = os.path.join(DATA, "docs")
+
+
+def find_editor(cfg):
+    pref = cfg.get("doc_editor", "").strip()
+    for name in ([pref] if pref else []) + list(EDITORS):
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def open_in_editor(editor, body):
+    """Write the text to a read-only file and open it in a normal text editor.
+    Orca reads every real editor (pluma, gedit...) with full document navigation."""
+    os.makedirs(DOCDIR, exist_ok=True)
+    now = time.time()
+    for f in os.listdir(DOCDIR):  # clean files older than a day
+        fp = os.path.join(DOCDIR, f)
+        try:
+            if now - os.path.getmtime(fp) > 86400:
+                os.chmod(fp, 0o644)
+                os.unlink(fp)
+        except OSError:
+            pass
+    path = os.path.join(DOCDIR, time.strftime("last-spoken-%H%M%S.txt", time.localtime(now)))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(body.rstrip("\n") + "\n")
+    os.chmod(path, 0o444)
+    subprocess.Popen([editor, path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return path
+
+
+def open_doc(cfg):
+    """Alt+Ctrl+W. doc_mode = editor (default): the text opens in pluma/gedit, a real editor
+    that Orca reads fully. doc_mode = list: our own list window. doc_mode = text: our own text window.
+    Without a desktop it saves a text file, like the list shortcut does."""
+    if not have_gtk():
+        return send_command("save")
+    ok = fresh_snapshot(cfg)
+    mode = cfg.get("doc_mode", "editor").strip().lower()
+    if mode == "editor":
+        editor = find_editor(cfg)
+        if editor and ok:
+            items = read_snapshot()
+            body = doc_text(items, cfg.get("doc_numbers", "0").strip() == "1") or DOC_EMPTY
+            try:
+                open_in_editor(editor, body)
+                return 0
+            except Exception:
+                pass
+        if not editor:
+            cfg["doc_mode"] = "list"  # no editor installed: the list is the safe fallback
+    close_old_dialog()
+    args = [sys.executable, os.path.abspath(__file__), "--doc-window"]
+    if not ok:
+        args.append("--failed")
+    subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return 0
+
+
+def read_snapshot():
+    try:
+        with open(SNAP, encoding="utf-8") as f:
+            return [t for t in json.load(f).get("items", []) if t]
+    except Exception:
+        return []
+
+
+def doc_text(items, numbered=False):
+    """The virtual window body: one sentence per line, newest first."""
+    lines = []
+    for t in items:
+        t = " ".join(t.split()) if isinstance(t, str) else ""
+        if not t:
+            continue
+        lines.append("%d. %s" % (len(lines) + 1, t) if numbered else t)
+    return "\n".join(lines)
+
+
+def copy_text(text, cfg):
+    ok = set_clipboard(text) is not None
+    try:
+        save_new_file(output_dir(cfg), text)
+    except Exception:
+        ok = False
+    return ok
+
+
+def dialog():
+    """A plain GTK list: arrows move, Enter copies and closes, Ctrl+C copies, Ctrl+S saves a file, Esc closes."""
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gtk, Gdk, GLib
+    cfg = load_config()
+    items = read_snapshot()
+    try:
+        os.makedirs(DATA, exist_ok=True)
+        open(PIDFILE, "w").write(str(os.getpid()))
+    except OSError:
+        pass
+    win = Gtk.Window(title="آخر الجمل المسموعة. أسهم للتنقل، Enter للنسخ، Ctrl+S للحفظ، Escape للإغلاق")
+    win.set_default_size(700, 480)
+    win.set_position(Gtk.WindowPosition.CENTER)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    win.add(box)
+    store = Gtk.ListStore(str, str)
+    for i, t in enumerate(items):
+        store.append(["%d. %s" % (i + 1, t), t])
+    if not items:
+        store.append(["مفيش جمل متسجلة", ""])
+    tv = Gtk.TreeView(model=store)
+    tv.set_headers_visible(False)
+    tv.set_enable_search(False)
+    col = Gtk.TreeViewColumn("الجملة", Gtk.CellRendererText(), text=0)
+    tv.append_column(col)
+    tv.get_accessible().set_name("قائمة الجمل. الأحدث الأول")
+    sw = Gtk.ScrolledWindow()
+    sw.set_vexpand(True)
+    sw.add(tv)
+    box.pack_start(sw, True, True, 0)
+    bar = Gtk.Box(spacing=6)
+    box.pack_start(bar, False, False, 0)
+
+    def current():
+        model, it = tv.get_selection().get_selected()
+        return model[it][1] if it else ""
+
+    def do_copy(close):
+        t = current()
+        if not t:
+            beep(False, cfg)
+            return
+        beep(copy_text(t, cfg), cfg)
+        if close:
+            GLib.timeout_add(250, Gtk.main_quit)
+
+    def do_save():
+        if not items:
+            beep(False, cfg)
+            return
+        try:
+            sys.path.insert(0, DATA)
+            import recorder
+            recorder.save_list(list(reversed(items)))
+            beep(True, cfg)
+        except Exception:
+            beep(False, cfg)
+
+    for label, fn in (("نسخ الجملة المحددة", lambda *_: do_copy(True)),
+                      ("حفظ القائمة في ملف", lambda *_: do_save()),
+                      ("إغلاق", lambda *_: Gtk.main_quit())):
+        b = Gtk.Button(label=label)
+        b.connect("clicked", fn)
+        bar.pack_start(b, True, True, 0)
+
+    def on_key(w, ev):
+        ctrl = ev.state & Gdk.ModifierType.CONTROL_MASK
+        k = Gdk.keyval_name(ev.keyval)
+        if k == "Escape":
+            Gtk.main_quit(); return True
+        if ctrl and k in ("c", "C"):
+            do_copy(False); return True
+        if ctrl and k in ("s", "S"):
+            do_save(); return True
+        if k in ("Return", "KP_Enter") and tv.has_focus():
+            do_copy(True); return True
+        return False
+
+    win.connect("key-press-event", on_key)
+    win.connect("destroy", Gtk.main_quit)
+    tv.connect("row-activated", lambda *a: do_copy(True))
+    first = store.get_iter_first()
+    if first:
+        tv.get_selection().select_iter(first)
+        tv.set_cursor(store.get_path(first))
+    win.show_all()
+    win.present_with_time(Gdk.CURRENT_TIME)
+    tv.grab_focus()
+    Gtk.main()
+    try:
+        os.unlink(PIDFILE)
+    except OSError:
+        pass
+    return 0
+
+
+def doc_window(failed=False):
+    """Alt+Ctrl+W: the last spoken text as a document you read line by line.
+
+    Arrows move line by line and Orca reads the line under the cursor,
+    Ctrl+C copies the selection (or the current line), Ctrl+A selects all,
+    Ctrl+S saves a text file, Enter copies the current line, Escape closes.
+    doc_mode = list in config.ini draws the same lines as a list instead.
+    """
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gtk, Gdk, GLib
+    cfg = load_config()
+    items = [] if failed else read_snapshot()
+    numbered = cfg.get("doc_numbers", "0").strip() == "1"
+    body = doc_text(items, numbered)
+    if failed:
+        body = DOC_NO_ORCA
+    elif not body.strip():
+        body = DOC_EMPTY
+    lines = body.split("\n")
+
+    try:
+        os.makedirs(DATA, exist_ok=True)
+        open(PIDFILE, "w").write(str(os.getpid()))
+    except OSError:
+        pass
+
+    win = Gtk.Window(title="آخر الكلام المنطوق. الأحدث الأول. %d سطر" % len(lines))
+    win.set_default_size(760, 520)
+    win.set_position(Gtk.WindowPosition.CENTER)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    win.add(box)
+    sw = Gtk.ScrolledWindow()
+    sw.set_vexpand(True)
+    sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+    box.pack_start(sw, True, True, 0)
+
+    mode = cfg.get("doc_mode", "list").strip().lower()
+    if mode == "editor":
+        mode = "list"  # editor mode with no editor or no snapshot: use the list
+    view = None
+    tree = None
+    buf = None
+    if mode == "list":
+        store = Gtk.ListStore(str)
+        for ln in lines:
+            store.append([ln])
+        tree = Gtk.TreeView(model=store)
+        tree.set_headers_visible(False)
+        tree.set_enable_search(False)
+        tree.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+        tree.append_column(Gtk.TreeViewColumn("السطر", Gtk.CellRendererText(), text=0))
+        tree.get_accessible().set_name("نص الكلام المنطوق. الأحدث الأول")
+        sw.add(tree)
+    else:
+        view = Gtk.TextView()
+        # Editable on purpose. Orca only gives real document movement (character by
+        # character, word by word, line by line, shift selection) in an editable text
+        # widget. Every change to the buffer is blocked a few lines below, so the
+        # text can never be edited: it reads like a file, nothing can be typed into it.
+        view.set_editable(True)
+        view.set_cursor_visible(True)
+        view.set_accepts_tab(False)
+        view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        view.set_left_margin(10)
+        view.set_right_margin(10)
+        view.set_top_margin(8)
+        view.set_bottom_margin(8)
+        view.get_accessible().set_name("نص الكلام المنطوق")
+        view.get_accessible().set_description("Ctrl+C نسخ، Ctrl+S حفظ، Escape إغلاق")
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        buf = view.get_buffer()
+        buf.set_text(body)
+        buf.place_cursor(buf.get_start_iter())
+
+        def no_insert(b, loc, text, length):
+            b.stop_emission_by_name("insert-text")
+
+        def no_delete(b, start, end):
+            b.stop_emission_by_name("delete-range")
+
+        buf.connect("insert-text", no_insert)
+        buf.connect("delete-range", no_delete)
+        try:  # GTK 3.24+ only: stops a pasted image too
+            buf.connect("insert-paintable", lambda b, *a: b.stop_emission_by_name("insert-paintable"))
+        except TypeError:
+            pass
+        sw.add(view)
+
+    bar = Gtk.Box(spacing=6)
+    box.pack_start(bar, False, False, 0)
+    status = Gtk.Label(label="")
+    status.set_xalign(0)
+    box.pack_start(status, False, False, 0)
+
+    def current_line():
+        if buf is not None:
+            it = buf.get_iter_at_mark(buf.get_insert())
+            s = buf.get_iter_at_line(it.get_line())
+            e = s.copy()
+            if not e.ends_line():
+                e.forward_to_line_end()
+            return buf.get_text(s, e, True)
+        path, _col = tree.get_cursor()
+        model = tree.get_model()
+        if path is not None:
+            return model[model.get_iter(path)][0]
+        model, it = tree.get_selection().get_selected()
+        return model[it][0] if it else ""
+
+    def selected_or_line():
+        if buf is not None:
+            bounds = buf.get_selection_bounds()  # empty tuple when nothing is selected
+            if bounds:
+                return buf.get_text(bounds[0], bounds[1], True)
+            return current_line()
+        model, paths = tree.get_selection().get_selected_rows()
+        if paths:
+            return "\n".join(model[p][0] for p in paths)
+        return current_line()
+
+    def all_text():
+        if buf is not None:
+            return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+        return "\n".join(row[0] for row in tree.get_model())
+
+    def do_copy(text, what):
+        if not text.strip():
+            beep(False, cfg)
+            return
+        ok = set_clipboard(text) is not None
+        beep(ok, cfg)
+        status.set_text(("اتنسخ " if ok else "مقدرتش أنسخ ") + what)
+
+    def do_save():
+        try:
+            path = save_new_file(output_dir(cfg), all_text(), prefix="orca-doc")
+            beep(True, cfg)
+            status.set_text("اتحفظ في: " + path)
+        except Exception:
+            beep(False, cfg)
+            status.set_text("مقدرتش أحفظ الملف")
+
+    def select_all():
+        if buf is not None:
+            buf.select_range(buf.get_start_iter(), buf.get_end_iter())
+        else:
+            tree.get_selection().select_all()
+
+    for label, fn in (("نسخ السطر", lambda *_: do_copy(current_line(), "السطر")),
+                      ("نسخ كل النص", lambda *_: do_copy(all_text(), "كل النص")),
+                      ("حفظ في ملف", lambda *_: do_save()),
+                      ("إغلاق", lambda *_: Gtk.main_quit())):
+        b = Gtk.Button(label=label)
+        b.connect("clicked", fn)
+        bar.pack_start(b, True, True, 0)
+
+    def on_key(w, ev):
+        ctrl = ev.state & Gdk.ModifierType.CONTROL_MASK
+        k = Gdk.keyval_name(ev.keyval)
+        if k == "Escape":
+            Gtk.main_quit(); return True
+        if ctrl and k in ("c", "C"):
+            do_copy(selected_or_line(), "اللي متحدد"); return True
+        if ctrl and k in ("a", "A"):
+            select_all(); return True
+        if ctrl and k in ("s", "S"):
+            do_save(); return True
+        if k in ("Return", "KP_Enter"):
+            do_copy(current_line(), "السطر"); return True
+        return False
+
+    win.connect("key-press-event", on_key)
+    win.connect("destroy", Gtk.main_quit)
+    for w in (view, tree):
+        if w is not None:
+            w.connect("key-press-event", on_key)
+    if tree is not None:
+        tree.connect("row-activated", lambda *a: do_copy(current_line(), "السطر"))
+        first = tree.get_model().get_iter_first()
+        if first:
+            tree.get_selection().select_iter(first)
+            tree.set_cursor(tree.get_model().get_path(first))
+    win.show_all()
+    win.present_with_time(Gdk.CURRENT_TIME)
+    (view or tree).grab_focus()
+
+    def _focus_again():
+        win.present_with_time(Gdk.CURRENT_TIME)
+        (view or tree).grab_focus()
+        try:
+            with open(os.path.join(DATA, "doc-window.log"), "w") as lf:
+                lf.write("active=%s focus=%s mode=%s\n" % (win.is_active(), (view or tree).has_focus(), mode))
+        except OSError:
+            pass
+        return False
+    GLib.timeout_add(300, _focus_again)
+    Gtk.main()
+    try:
+        os.unlink(PIDFILE)
+    except OSError:
+        pass
+    return 0
+
+
+def tone_test():
+    player = tone_player()
+    print("أداة الصوت: %s" % (player or "مفيش"))
+    if player is None:
+        print("مفيش أداة صوت على الجهاز، فالنغمات مش هتشتغل.")
+        print("سطب: sudo apt install -y pulseaudio-utils alsa-utils")
+        return 1
+    path = tone_file(True)
+    command = tone_command(path) if path else None
+    if not command:
+        print("مش قادر أجهز النغمة.")
+        return 1
+    try:
+        code = subprocess.run(command, timeout=10, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode
+    except Exception as error:
+        print("النغمة فشلت: %s" % error)
+        return 1
+    if code != 0:
+        print("أداة الصوت %s رجعت خطأ %d." % (player, code))
+        return 1
+    print("النغمة اشتغلت عبر %s. لازم تكون سمعتها." % player)
+    return 0
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--tone-test":
+        return tone_test()
+    if len(sys.argv) > 1 and sys.argv[1] in ("--prev", "--next"):
+        return send_command(sys.argv[1][2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "--list":
+        return open_list(load_config())
+    if len(sys.argv) > 1 and sys.argv[1] == "--doc":
+        return open_doc(load_config())
+    if len(sys.argv) > 1 and sys.argv[1] == "--dialog":
+        return dialog()
+    if len(sys.argv) > 1 and sys.argv[1] == "--doc-window":
+        return doc_window(failed="--failed" in sys.argv[2:])
+    cfg = load_config()
+    try:
+        with open(LAST_FILE, encoding="utf-8") as f:
+            text = f.read().strip()
+    except OSError:
+        text = ""
+    if not text:
+        # ممكن last.txt يبقى فاضي أو قديم. بنطلب من أوركا يعيد كتابته من
+        # آخر جملة في ذاكرته، وبعدين بنقرا تاني.
+        send_command("refresh")
+        time.sleep(0.4)
+        try:
+            with open(LAST_FILE, encoding="utf-8") as f:
+                text = f.read().strip()
+        except OSError:
+            text = ""
+    if not text:
+        print("No spoken text saved yet. Is the Orca part installed and Orca restarted?", file=sys.stderr)
+        beep(False, cfg)
+        return 1
+    ok = True
+    try:
+        save_new_file(output_dir(cfg), text)
+    except Exception as e:
+        print("Could not write the file:", e, file=sys.stderr)
+        ok = False
+    tool = set_clipboard(text)
+    if tool is None:
+        print("No clipboard tool found. Install xclip.", file=sys.stderr)
+        ok = False
+    beep(ok, cfg)
+    return 0 if ok else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
